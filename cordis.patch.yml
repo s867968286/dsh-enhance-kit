@@ -1,0 +1,8 @@
+# dsh-enhance-kit bundle 层：包被安装时自动应用（`package.json` 的
+# `dsh.bundle.patch` 指向本文件），所以往 profile 里加这个包就得到这行装配，
+# 不需要手改 profile 的 cordis.patch.yml。
+#
+# 纯增量：只插入本插件自己的一行，不覆盖、不禁用任何核心行。
+- insert:
+    - id: dsh-enhance-kit
+      name: dsh-enhance-kit
