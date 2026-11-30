@@ -10,7 +10,7 @@
 // 本模块不接收任何调用方传入的路径。目录一律由本插件按官方编码算法
 // 从 header.cwd 正向算出，再用 realpath 校验它仍在 sessions 根之内。
 import { join, resolve } from 'node:path'
-import { lstat, readdir, readFile, realpath, writeFile, mkdir } from 'node:fs/promises'
+import { lstat, readdir, readFile, realpath, mkdir, open, rename, unlink } from 'node:fs/promises'
 
 import { dshHome, projectionCacheDir, encodeSegment, isInside } from './paths.js'
 import { disposeDir, disposeFile } from './trash.js'
@@ -192,7 +192,26 @@ async function readPending() {
 async function writePending(entries) {
   const path = pendingPath()
   await mkdir(join(dshHome(), 'storages'), { recursive: true })
-  await writeFile(path, JSON.stringify({ version: PENDING_VERSION, entries }, null, 2), 'utf8')
+  // 原子写：同目录临时文件（O_EXCL 独占创建）→ fsync 刷盘 → rename 覆盖。
+  // 早先直接 writeFile 覆盖正式文件，进程写到一半被杀会留下截断 JSON，下次
+  // 启动 readPending 解析失败就把「收尾/删除入口」整条堵死。rename 是原子的：
+  // 磁盘上要么是旧内容、要么是完整新内容，绝不会出现半截。
+  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`
+  const data = JSON.stringify({ version: PENDING_VERSION, entries }, null, 2)
+  let handle
+  try {
+    handle = await open(tmp, 'wx')
+    await handle.writeFile(data, 'utf8')
+    await handle.sync()
+  } finally {
+    await handle?.close()
+  }
+  try {
+    await rename(tmp, path)
+  } catch (error) {
+    await unlink(tmp).catch(() => {})
+    throw error
+  }
 }
 
 async function addPending(sessionId, workspaceIds) {
@@ -236,6 +255,27 @@ function isRunning(ctx, sessionId) {
   }
 }
 
+/** 从 subagents 投影补全后代（内存态；磁盘 header 可能缺失或尚未 flush）。读不出返回空。 */
+async function inMemoryDescendants(ctx, rootId) {
+  const subagents = ctx.get('subagents')
+  if (subagents === undefined || subagents === null || typeof subagents.listDescendants !== 'function') return []
+  try {
+    const list = await subagents.listDescendants(rootId)
+    if (!Array.isArray(list)) return []
+    return list
+      .filter((entry) => entry !== null && typeof entry === 'object' && entry.id !== undefined && entry.id !== null)
+      .map((entry) => ({
+        id: String(entry.id),
+        depth: typeof entry.depth === 'number' && entry.depth > 0 ? entry.depth : 1,
+      }))
+      .filter((entry) => entry.id !== '' && entry.id !== String(rootId))
+  } catch {
+    // 投影未挂载（SUBAGENT_CONTROL_PROJECTIONS_UNAVAILABLE）或其它异常：忽略。
+    // 磁盘 header 扫描仍是主来源，这里只是补漏。
+    return []
+  }
+}
+
 /**
  * 目标会话的 subagent 后代，最深优先。
  *
@@ -247,7 +287,7 @@ function isRunning(ctx, sessionId) {
  * 官方退回 `_no-cwd`），所以只扫父会话所在的那一个目录，不再全库列举。
  * 每层都从「该父的父目录」开始扫，是为了容忍跨目录的历史数据。
  */
-async function descendantsOf(locator, rootId) {
+async function descendantsOf(ctx, locator, rootId) {
   const scanned = new Set()
   const depth = new Map([[rootId, 0]])
   const ordered = []
@@ -268,6 +308,16 @@ async function descendantsOf(locator, rootId) {
     }
   }
   await walk(rootId, 1)
+  // 磁盘 header 损坏或尚未 flush 的实时子会话扫不出来，从 subagents 投影补全。
+  // 只补「确实有独立磁盘目录」的：纯内存/旁注若没有目录就没有文件可删，硬塞
+  // 进来只会在 deleteOne 里变成 not-found 噪音。
+  for (const entry of await inMemoryDescendants(ctx, rootId)) {
+    if (depth.has(entry.id)) continue
+    const dirs = await locator.dirsOf(entry.id)
+    if (dirs.length === 0) continue
+    depth.set(entry.id, entry.depth)
+    ordered.push(entry.id)
+  }
   // 深的后代先删：级别降序即最深优先。
   return ordered.sort((a, b) => (depth.get(b) ?? 0) - (depth.get(a) ?? 0))
 }
@@ -278,10 +328,11 @@ async function descendantsOf(locator, rootId) {
 
 /**
  * 删除一个会话（不含级联），调用方保证已通过拒绝条件检查。
- * @returns `{ live, warnings }`
+ * @returns `{ live, warnings, notes }`；notes 是删除成功后的说明性提示，不按错误处理。
  */
 async function deleteOne(ctx, sessionId, { locator, workspaces, registry }) {
   const warnings = []
+  const notes = []
   const live = isLive(ctx, sessionId)
 
   const dirs = await locator.dirsOf(sessionId)
@@ -372,6 +423,13 @@ async function deleteOne(ctx, sessionId, { locator, workspaces, registry }) {
     }
   }
 
+  // 会话仍活在内存里（打开着或刚聊过、agent 未释放）。插件层没有 dispose 能力
+  // （AgentHandle.dispose 只在 create/resume 调用方手里），磁盘记录虽已删，内存
+  // 副本要到进程重启才消失；A′ 不硬拦，只如实告警，让用户知道刷新后可能再现。
+  if (live.live) {
+    notes.push(`会话「${sessionId}」仍打开在运行内存中，磁盘记录已删除；彻底释放需重启 DSH，刷新列表时它可能再次出现`)
+  }
+
   // 广播移除，让所有已连接的客户端立刻把这一行丢掉。级联的子会话也要广播：
   // 官方侧栏是在渲染期过滤 subagent 行，不是把它们挡在 store 之外。
   try {
@@ -380,7 +438,7 @@ async function deleteOne(ctx, sessionId, { locator, workspaces, registry }) {
     // 纯展示用：漏一次广播只是让列表刷新得晚一点。
   }
 
-  return { live: live.live, warnings }
+  return { live: live.live, warnings, notes }
 }
 
 /**
@@ -407,7 +465,7 @@ export async function deleteSession(ctx, sessionId, options = {}) {
   // 工作区账本每次现取：detach 会改写它，缓存下来会让后续会话的 accounted 失真。
   const workspaces = registry.list()
 
-  const descendants = await descendantsOf(locator, sessionId)
+  const descendants = await descendantsOf(ctx, locator, sessionId)
 
   const targets = [sessionId, ...descendants]
   for (const id of targets) {
@@ -422,6 +480,7 @@ export async function deleteSession(ctx, sessionId, options = {}) {
   }
 
   const warnings = []
+  const notes = []
   const deletedSubagents = []
   // 最深优先；单个子会话失败不中断整棵子树，它已经进了待收尾队列。
   for (const id of descendants) {
@@ -429,6 +488,7 @@ export async function deleteSession(ctx, sessionId, options = {}) {
       const result = await deleteOne(ctx, id, { locator, workspaces, registry })
       deletedSubagents.push(id)
       warnings.push(...result.warnings)
+      notes.push(...result.notes)
     } catch (error) {
       warnings.push(`子会话 ${id} 删除失败：${messageOf(error)}`)
     }
@@ -436,11 +496,13 @@ export async function deleteSession(ctx, sessionId, options = {}) {
 
   const result = await deleteOne(ctx, sessionId, { locator, workspaces, registry })
   warnings.push(...result.warnings)
+  notes.push(...result.notes)
 
   return {
     sessionId,
     live: result.live,
     warnings,
+    notes,
     ...(deletedSubagents.length > 0
       ? { subagents: { total: deletedSubagents.length, sessionIds: deletedSubagents } }
       : {}),

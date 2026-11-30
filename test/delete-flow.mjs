@@ -158,6 +158,60 @@ assert(swept.deleted.includes(staleId), `启动自愈应删除残留会话，实
 const staleLeft = await readdir(staleDir).catch(() => [])
 assert(staleLeft.length === 0, '残留会话目录应被清除')
 
+// ── 7) C：磁盘 header 扫不到时，用 subagents 投影补全后代 ────────────────
+const parent2 = 'session-parent2'
+const nativeChild = 'session-native-child'
+const nativeChildDir = sessionDirOf(root, cwd, nativeChild)
+await writeHeader(sessionDirOf(root, cwd, parent2), { id: parent2, version: 4, createdAt: 10, cwd, isSeeded: false })
+// 子会话 header 故意不带 origin:'subagent'，模拟「磁盘扫不到」的情形。
+await writeHeader(nativeChildDir, { id: nativeChild, version: 4, createdAt: 11, cwd, isSeeded: false })
+const ctxProjection = {
+  get(name) {
+    if (name === 'sessionPersistence') return persistence
+    if (name === 'workspaceRegistry') return registry
+    if (name === 'sessions') return { get: () => undefined }
+    if (name === 'subagents') {
+      return {
+        listDescendants: async (rootId) => (rootId === parent2
+          ? [{ id: nativeChild, parentId: parent2, depth: 1, kind: 'child', activity: 'inactive' }]
+          : []),
+      }
+    }
+    return undefined
+  },
+  emit() {},
+  logger: { info() {}, warn() {} },
+}
+const projResult = await deleteSession(ctxProjection, parent2, {})
+assert(projResult.subagents?.total === 1, `subagents 投影补全的后代应被级联删除，实际 ${projResult.subagents?.total}`)
+assert((await readdir(nativeChildDir).catch(() => [])).length === 0, '投影补全的子会话目录应被删除')
+
+// ── 8) A′：删除「仍活在内存」的会话不硬拦，但给出明确告警 ────────────────
+const liveId = 'session-live'
+const liveDir = sessionDirOf(root, cwd, liveId)
+await writeHeader(liveDir, { id: liveId, version: 4, createdAt: 20, cwd, isSeeded: false })
+const ctxLive = {
+  get(name) {
+    if (name === 'sessionPersistence') return persistence
+    if (name === 'workspaceRegistry') return registry
+    if (name === 'sessions') return { get: (id) => (id === liveId ? { id } : undefined) }
+    return undefined
+  },
+  emit() {},
+  logger: { info() {}, warn() {} },
+}
+const liveResult = await deleteSession(ctxLive, liveId, {})
+assert(liveResult.live === true, '内存中仍活着应标记 live=true')
+assert(liveResult.notes.some((w) => String(w).includes('仍打开在运行内存中')), `应给出 live 说明（非错误级），实际 ${JSON.stringify(liveResult.notes)}`)
+assert(!liveResult.warnings.some((w) => String(w).includes('仍打开在运行内存中')), 'live 说明不应留在 warnings 里被标红')
+assert((await readdir(liveDir).catch(() => [])).length === 0, 'live 会话磁盘目录仍应被删除')
+// 内存副本未释放：墓碑与待收尾标记应保留，等重启收尾。
+assert(archived.has(liveId), 'live 会话的墓碑应保留以便重启后收尾')
+
+// ── 9) B：待收尾标记原子写，不留 .tmp 残片 ──────────────────────────────
+const storageEntries = await readdir(join(home, 'storages')).catch(() => [])
+assert(!storageEntries.some((name) => name.includes('.tmp')), `待收尾标记不应残留临时文件，实际 ${JSON.stringify(storageEntries)}`)
+
 await rm(home, { recursive: true, force: true })
 await rm(outside, { recursive: true, force: true })
 
@@ -166,5 +220,5 @@ if (failures.length > 0) {
   for (const failure of failures) console.error('  - ' + failure)
   process.exitCode = 1
 } else {
-  console.log('OK: 路径推导、级联删除、当前会话拒绝、符号链接、启动自愈均通过')
+  console.log('OK: 路径推导、级联删除、当前会话拒绝、符号链接、启动自愈、投影补全、live 告警、原子写均通过')
 }

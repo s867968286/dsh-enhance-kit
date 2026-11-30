@@ -43,7 +43,7 @@ window.__ModuleLoader__.load({
     const zh = {
       'menu.delete': '删除会话',
       'menu.deleteConfirm': '删除会话？',
-      'menu.deleteBody': '会话「{title}」及其全部记录将被永久删除，无法恢复。',
+      'menu.deleteBody': '会话「{title}」及其全部记录将被永久删除，无法恢复。若它仍在打开状态，彻底释放内存副本需要重启 DSH。',
       'menu.confirm': '删除',
       'menu.cancel': '取消',
       'menu.deleting': '正在删除…',
@@ -57,7 +57,7 @@ window.__ModuleLoader__.load({
       'batch.deleteLabel': '批量删除（{n}）',
       'batch.archiveLabel': '批量归档（{n}）',
       'batch.deleteTitle': '删除 {n} 个会话？',
-      'batch.deleteBody': '所选会话及其全部记录将被永久删除，无法恢复。',
+      'batch.deleteBody': '所选会话及其全部记录将被永久删除，无法恢复。仍在打开状态的那些，彻底释放内存副本需要重启 DSH。',
       'batch.archiveTitle': '归档 {n} 个会话？',
       'batch.archiveBody': '所选会话将从会话列表移到归档中，可随时取消归档。',
       'batch.archiveConfirm': '归档',
@@ -86,7 +86,7 @@ window.__ModuleLoader__.load({
     const en = {
       'menu.delete': 'Delete session',
       'menu.deleteConfirm': 'Delete session?',
-      'menu.deleteBody': 'Session "{title}" and all of its records will be permanently deleted.',
+      'menu.deleteBody': 'Session "{title}" and all of its records will be permanently deleted. If it is still open, a DSH restart is required to fully release it.',
       'menu.confirm': 'Delete',
       'menu.cancel': 'Cancel',
       'menu.deleting': 'Deleting…',
@@ -100,7 +100,7 @@ window.__ModuleLoader__.load({
       'batch.deleteLabel': 'Delete selected ({n})',
       'batch.archiveLabel': 'Archive selected ({n})',
       'batch.deleteTitle': 'Delete {n} sessions?',
-      'batch.deleteBody': 'The selected sessions and all of their records will be permanently deleted.',
+      'batch.deleteBody': 'The selected sessions and all of their records will be permanently deleted. Any still open require a DSH restart to fully release.',
       'batch.archiveTitle': 'Archive {n} sessions?',
       'batch.archiveBody': 'The selected sessions move to the archive and can be unarchived later.',
       'batch.archiveConfirm': 'Archive',
@@ -435,6 +435,8 @@ window.__ModuleLoader__.load({
         plainToast('ok', t('menu.deleted', { title: displayTitle || sessionId }))
       }
       for (const warning of value?.warnings ?? []) plainToast('err', warning)
+      // 仍在内存中的说明属成功提示，批量删除同样按成功处理，故用普通级别。
+      for (const note of value?.notes ?? []) plainToast('ok', note)
       return value
     }
 
